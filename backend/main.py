@@ -11,7 +11,18 @@ import dns.resolver
 from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 app = FastAPI(title='MailSentinelAI', description='AI-Powered Email Threat Detection and Forensic Intelligence Platform', version='7.0.0')
-app.add_middleware(CORSMiddleware, allow_origins=['http://localhost:5173', 'http://localhost:5175'], allow_credentials=True, allow_methods=['*'], allow_headers=['*'])
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:5175",
+        "https://mail-sentinel-ai.vercel.app"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 def get_threat_level(score):
     if score >= 85:
