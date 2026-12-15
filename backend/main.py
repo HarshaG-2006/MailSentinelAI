@@ -8,7 +8,7 @@ from email.parser import BytesParser
 from urllib.parse import urlparse
 import requests
 import dns.resolver
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 app = FastAPI(title='MailSentinelAI', description='AI-Powered Email Threat Detection and Forensic Intelligence Platform', version='7.0.0')
 
@@ -295,41 +295,61 @@ def get_ip_geolocation(ip):
     except Exception as e:
         return {'status': 'LOOKUP_FAILED', 'ip': ip, 'details': str(e)}
 
+
 def analyze_ip(ip):
-    result = {'ip': ip, 'status': 'ANALYZED', 'type': 'UNKNOWN', 'risk_score': 0, 'risk_level': 'LOW', 'indicators': [], 'geolocation': None}
+    result = {
+        'ip': ip,
+        'status': 'ANALYZED',
+        'type': 'UNKNOWN',
+        'risk_score': 0,
+        'risk_level': 'LOW',
+        'indicators': [],
+        'geolocation': None
+    }
+
     try:
         ip_obj = ipaddress.ip_address(ip)
+
         if ip_obj.is_private:
             result['type'] = 'PRIVATE'
             result['indicators'].append('Private IP address')
+
         elif ip_obj.is_loopback:
             result['type'] = 'LOOPBACK'
             result['indicators'].append('Loopback IP address')
+
         elif ip_obj.is_link_local:
             result['type'] = 'LINK_LOCAL'
             result['indicators'].append('Link-local IP address')
+
         elif ip_obj.is_multicast:
             result['type'] = 'MULTICAST'
             result['risk_score'] += 10
             result['indicators'].append('Multicast IP address')
+
         elif ip_obj.is_reserved:
             result['type'] = 'RESERVED'
             result['risk_score'] += 10
             result['indicators'].append('Reserved IP address')
+
         else:
             result['type'] = 'PUBLIC'
+
+            # Geolocation is informational only.
+            # It must not increase the threat score.
             geo = get_ip_geolocation(ip)
             result['geolocation'] = geo
-            if geo.get('status') == 'FOUND':
-                result['risk_score'] += 10
-                result['indicators'].append('Public IP address identified and geolocated')
+
     except ValueError:
         result['status'] = 'INVALID'
         result['risk_score'] = 0
         result['indicators'].append('Invalid IP address')
+
     result['risk_score'] = min(result['risk_score'], 100)
     result['risk_level'] = get_threat_level(result['risk_score'])
+
     return result
+
 
 def parse_dkim_signature(message):
     dkim_header = message.get('DKIM-Signature')
@@ -377,47 +397,127 @@ def analyze_authentication(message, sender_domain):
     dmarc = check_dmarc(sender_domain)
     return {'status': 'ANALYZED', 'authentication_results_header': authentication_results, 'spf': {'header_result': header_spf, 'live_dns': spf}, 'dkim': {'header_result': header_dkim, 'live_dns': dkim}, 'dmarc': {'header_result': header_dmarc, 'live_dns': dmarc}}
 
+
 def analyze_sender(message):
     from_header = safe_text(message.get('From'))
     reply_to = safe_text(message.get('Reply-To'))
     return_path = safe_text(message.get('Return-Path'))
+
     display_name = ''
     email_address = ''
-    match = re.search('(?:"?([^"<]*)"?\\s*)?<([^>]+)>', from_header)
+
+    match = re.search(r'("?([^"<]*)"?\s*)?<([^>]+)>', from_header)
+
     if match:
-        display_name = (match.group(1) or '').strip()
-        email_address = (match.group(2) or '').strip()
+        display_name = (match.group(2) or '').strip()
+        email_address = (match.group(3) or '').strip()
     else:
         email_address = from_header
-    domain = ''
-    if '@' in email_address:
-        domain = email_address.split('@', 1)[1].lower()
-    reply_domain = ''
-    if '@' in reply_to:
-        reply_domain = reply_to.split('@', 1)[1].lower()
-    return_path_domain = ''
-    if '@' in return_path:
-        return_path_domain = return_path.split('@', 1)[1].lower()
+
+    def extract_domain(address):
+        match = re.search(r'@([^>\s]+)', address)
+        return match.group(1).lower().strip('. ') if match else ''
+
+    domain = extract_domain(email_address)
+    reply_domain = extract_domain(reply_to)
+    return_path_domain = extract_domain(return_path)
+
     risk_score = 0
     indicators = []
-    if reply_domain and domain and (reply_domain != domain):
-        risk_score += 25
-        indicators.append('Reply-To domain differs from sender domain')
-    if return_path_domain and domain and (return_path_domain != domain):
-        risk_score += 30
-        indicators.append('Return-Path domain differs from sender domain')
-    free_providers = {'gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com'}
-    known_org_words = ['paypal', 'microsoft', 'apple', 'amazon', 'google', 'bank', 'security', 'support', 'admin', 'billing']
+
+    free_providers = {
+        'gmail.com', 'yahoo.com', 'outlook.com',
+        'hotmail.com'
+    }
+
+    known_org_words = [
+        'paypal', 'microsoft', 'apple', 'amazon',
+        'google', 'bank', 'security', 'support',
+        'admin', 'billing'
+    ]
+
+    lookalike_patterns = [
+        'paypa1', 'micros0ft', 'g00gle',
+        'amaz0n', 'app1e', 'faceb00k',
+        'netfl1x'
+    ]
+
     display_lower = display_name.lower()
-    if domain in free_providers and any((word in display_lower for word in known_org_words)):
+
+    # ----------------------------------------------------
+    # Reply-To mismatch
+    # ----------------------------------------------------
+
+    if reply_domain and domain and reply_domain != domain:
         risk_score += 25
-        indicators.append('Possible organization impersonation using free email provider')
-    if any((word in display_lower for word in known_org_words)):
-        if domain in free_providers:
-            risk_score += 15
-            indicators.append('Sender display name may impersonate a known organization')
+        indicators.append(
+            'Reply-To domain differs from sender domain'
+        )
+
+    # ----------------------------------------------------
+    # Return-Path mismatch
+    # ----------------------------------------------------
+
+    if return_path_domain and domain and return_path_domain != domain:
+        risk_score += 10
+        indicators.append(
+            'Return-Path domain differs from sender domain'
+        )
+
+    # ----------------------------------------------------
+    # Organization impersonation
+    # ----------------------------------------------------
+
+    impersonated_org = any(
+        word in display_lower for word in known_org_words
+    )
+
+    free_provider_impersonation = (
+        domain in free_providers and impersonated_org
+    )
+
+    if free_provider_impersonation:
+        risk_score += 40
+        indicators.append(
+            'Possible organization impersonation using free email provider'
+        )
+
+    # ----------------------------------------------------
+    # Look-alike sender domain
+    # ----------------------------------------------------
+
+    if any(pattern in domain for pattern in lookalike_patterns):
+        risk_score += 35
+        indicators.append(
+            'Sender domain contains a possible brand look-alike'
+        )
+
+    # ----------------------------------------------------
+    # Combined impersonation signals
+    # ----------------------------------------------------
+
+    if free_provider_impersonation and reply_domain:
+        if any(pattern in reply_domain for pattern in lookalike_patterns):
+            risk_score += 30
+            indicators.append(
+                'Organization impersonation combined with suspicious Reply-To domain'
+            )
+
     risk_score = min(risk_score, 100)
-    return {'display_name': display_name, 'email': email_address, 'domain': domain, 'reply_to': reply_to, 'reply_domain': reply_domain, 'return_path': return_path, 'return_path_domain': return_path_domain, 'risk_score': risk_score, 'risk_level': get_threat_level(risk_score), 'indicators': indicators}
+
+    return {
+        'display_name': display_name,
+        'email': email_address,
+        'domain': domain,
+        'reply_to': reply_to,
+        'reply_domain': reply_domain,
+        'return_path': return_path,
+        'return_path_domain': return_path_domain,
+        'risk_score': risk_score,
+        'risk_level': get_threat_level(risk_score),
+        'indicators': indicators
+    }
+
 
 def analyze_url(url):
     result = {'url': url, 'domain': '', 'scheme': '', 'risk_score': 0, 'risk_level': 'LOW', 'indicators': [], 'domain_intelligence': None}
@@ -667,58 +767,235 @@ def root():
 def health():
     return {'status': 'healthy', 'service': 'MailSentinelAI', 'version': '7.0.0'}
 
+
 @app.post('/analyze')
-async def analyze_email(file: UploadFile=File(...)):
+async def analyze_email(file: UploadFile = File(...)):
+    MAX_FILE_SIZE = 30 * 1024 * 1024
+    CHUNK_SIZE = 1024 * 1024
+
     try:
-        content = await file.read()
+        # Validate the uploaded filename
+        if not file.filename or not file.filename.lower().endswith('.eml'):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid file. Please upload an .eml email file."
+            )
+
+        # Read the file safely in chunks
+        content_chunks = []
+        total_size = 0
+
+        while True:
+            chunk = await file.read(CHUNK_SIZE)
+
+            if not chunk:
+                break
+
+            total_size += len(chunk)
+
+            if total_size > MAX_FILE_SIZE:
+                raise HTTPException(
+                    status_code=413,
+                    detail="File too large. Maximum allowed size is 30 MB."
+                )
+
+            content_chunks.append(chunk)
+
+        content = b''.join(content_chunks)
+
+        # Reject empty files
+        if not content.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded email file is empty."
+            )
+
+        # Parse the email
         message = BytesParser(policy=policy.default).parsebytes(content)
+
+        # Validate basic email headers
+        if not any(message.get(header) for header in ['From', 'Subject', 'Date', 'To']):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid email file. No recognizable email headers found."
+            )
+
+        # ----------------------------------------------------
+        # EXISTING EMAIL ANALYSIS
+        # ----------------------------------------------------
+
         sender_result = analyze_sender(message)
         sender_domain = sender_result.get('domain', '')
         authentication = analyze_authentication(message, sender_domain)
         body = extract_email_body(message)
         urls = extract_urls(body)
+
         if message.is_multipart():
             for part in message.walk():
                 if part.get_content_type() == 'text/html':
                     try:
                         html_body = part.get_content()
                         html_urls = extract_urls(html_body)
+
                         for url in html_urls:
                             if url not in urls:
                                 urls.append(url)
                     except Exception:
                         pass
+
         url_results = [analyze_url(url) for url in urls]
+
         attachments = []
+
         for part in message.walk():
             filename = part.get_filename()
+
             if filename:
                 payload = part.get_payload(decode=True)
+
                 if payload is None:
                     payload = b''
+
                 content_type = part.get_content_type()
-                attachment_result = analyze_attachment(filename, content_type, payload)
+
+                attachment_result = analyze_attachment(
+                    filename,
+                    content_type,
+                    payload
+                )
+
                 attachments.append(attachment_result)
-        all_text = body + '\n' + '\n'.join((str(value) for value in message.items()))
+
+        all_text = body + '\n' + '\n'.join(
+            str(value) for value in message.items()
+        )
+
         extracted_ips = extract_ips(all_text)
         received_ips = extract_received_ips(message)
         all_ips = list(dict.fromkeys(extracted_ips + received_ips))
+
         ip_results = [analyze_ip(ip) for ip in all_ips]
+
         domain_intelligence = []
+
         for url_result in url_results:
             domain_info = url_result.get('domain_intelligence')
-            if domain_info and (not any((existing.get('domain') == domain_info.get('domain') for existing in domain_intelligence))):
+
+            if domain_info and not any(
+                existing.get('domain') == domain_info.get('domain')
+                for existing in domain_intelligence
+            ):
                 domain_intelligence.append(domain_info)
-        url_score = max([result['risk_score'] for result in url_results], default=0)
-        attachment_score = max([attachment['risk_score'] for attachment in attachments], default=0)
-        ip_score = max([ip['risk_score'] for ip in ip_results], default=0)
-        content_analysis = analyze_content(body, sender_result, urls, attachments)
+
+        url_score = max(
+            [result['risk_score'] for result in url_results],
+            default=0
+        )
+
+        attachment_score = max(
+            [attachment['risk_score'] for attachment in attachments],
+            default=0
+        )
+
+        ip_score = max(
+            [ip['risk_score'] for ip in ip_results],
+            default=0
+        )
+
+        content_analysis = analyze_content(
+            body,
+            sender_result,
+            urls,
+            attachments
+        )
+
         content_score = content_analysis['risk_score']
         sender_score = sender_result['risk_score']
-        domain_score = max([domain.get('risk_score', 0) for domain in domain_intelligence], default=0)
-        final_score = calculate_final_score(content_score, sender_score, url_score, attachment_score, ip_score, authentication, domain_score)
+
+        domain_score = max(
+            [domain.get('risk_score', 0) for domain in domain_intelligence],
+            default=0
+        )
+
+        final_score = calculate_final_score(
+            content_score,
+            sender_score,
+            url_score,
+            attachment_score,
+            ip_score,
+            authentication,
+            domain_score
+        )
+
         threat_indicators = content_analysis.get('indicators', [])
-        risk_breakdown = {'content': {'risk_score': content_score, 'risk_level': get_threat_level(content_score), 'indicators': content_analysis.get('indicators', [])}, 'sender_spoofing': sender_result, 'url_threat': {'risk_score': url_score, 'risk_level': get_threat_level(url_score), 'urls': url_results}, 'domain_intelligence': {'risk_score': max([domain.get('risk_score', 0) for domain in domain_intelligence], default=0), 'risk_level': get_threat_level(max([domain.get('risk_score', 0) for domain in domain_intelligence], default=0)), 'domains': domain_intelligence}, 'attachment_threat': {'risk_score': attachment_score, 'risk_level': get_threat_level(attachment_score), 'attachments': attachments}, 'ip_intelligence': {'risk_score': ip_score, 'risk_level': get_threat_level(ip_score), 'ips': ip_results}}
-        return {'filename': file.filename, 'subject': message.get('Subject', ''), 'from': message.get('From', ''), 'to': message.get('To', ''), 'reply_to': message.get('Reply-To', ''), 'return_path': message.get('Return-Path', ''), 'authentication': authentication, 'sender_spoofing': sender_result, 'attachments': attachments, 'urls': url_results, 'ips': ip_results, 'email_body': body, 'threat_analysis': {'risk_score': content_score, 'risk_level': get_threat_level(content_score), 'indicators': threat_indicators}, 'risk_score': final_score, 'threat_level': get_threat_level(final_score), 'risk_breakdown': risk_breakdown, 'domain_intelligence': domain_intelligence, 'forensic_notes': ['Live DNS checks provide domain configuration intelligence.', 'IP geolocation is informational and does not by itself indicate malicious activity.', 'DKIM public-key presence is checked, but full cryptographic DKIM signature verification is not implemented.', 'Domain risk combines DNS configuration, structure, suspicious wording, and explainable brand look-alike signals.']}
-    except Exception as e:
-        return {'error': str(e)}
+
+        risk_breakdown = {
+            'content': {
+                'risk_score': content_score,
+                'risk_level': get_threat_level(content_score),
+                'indicators': content_analysis.get('indicators', [])
+            },
+            'sender_spoofing': sender_result,
+            'url_threat': {
+                'risk_score': url_score,
+                'risk_level': get_threat_level(url_score),
+                'urls': url_results
+            },
+            'domain_intelligence': {
+                'risk_score': domain_score,
+                'risk_level': get_threat_level(domain_score),
+                'domains': domain_intelligence
+            },
+            'attachment_threat': {
+                'risk_score': attachment_score,
+                'risk_level': get_threat_level(attachment_score),
+                'attachments': attachments
+            },
+            'ip_intelligence': {
+                'risk_score': ip_score,
+                'risk_level': get_threat_level(ip_score),
+                'ips': ip_results
+            }
+        }
+
+        return {
+            'filename': file.filename,
+            'subject': message.get('Subject', ''),
+            'from': message.get('From', ''),
+            'to': message.get('To', ''),
+            'reply_to': message.get('Reply-To', ''),
+            'return_path': message.get('Return-Path', ''),
+            'authentication': authentication,
+            'sender_spoofing': sender_result,
+            'attachments': attachments,
+            'urls': url_results,
+            'ips': ip_results,
+            'email_body': body,
+            'threat_analysis': {
+                'risk_score': content_score,
+                'risk_level': get_threat_level(content_score),
+                'indicators': threat_indicators
+            },
+            'risk_score': final_score,
+            'threat_level': get_threat_level(final_score),
+            'risk_breakdown': risk_breakdown,
+            'domain_intelligence': domain_intelligence,
+            'forensic_notes': [
+                'Live DNS checks provide domain configuration intelligence.',
+                'IP geolocation is informational and does not by itself indicate malicious activity.',
+                'DKIM public-key presence is checked, but full cryptographic DKIM signature verification is not implemented.',
+                'Domain risk combines DNS configuration, structure, suspicious wording, and explainable brand look-alike signals.'
+            ]
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="An internal error occurred while analyzing the email."
+        )
+
+    finally:
+        await file.close()
