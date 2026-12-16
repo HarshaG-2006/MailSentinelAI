@@ -8,6 +8,7 @@ from email.parser import BytesParser
 from urllib.parse import urlparse
 import requests
 import dns.resolver
+import dkim
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 app = FastAPI(title='MailSentinelAI', description='AI-Powered Email Threat Detection and Forensic Intelligence Platform', version='7.0.0')
@@ -373,31 +374,117 @@ def check_dkim(message, sender_domain):
         record_domain = f'{selector}._domainkey.{dkim_domain}'
         records = get_txt_records(record_domain)
         if records:
-            return {'status': 'PUBLIC_KEY_FOUND', 'selector': selector, 'domain': dkim_domain, 'record': records[0], 'details': 'DKIM public key record found. Cryptographic signature verification is not implemented.'}
+            return {'status': 'PUBLIC_KEY_FOUND', 'selector': selector, 'domain': dkim_domain, 'record': records[0], 'details': 'DKIM public key record found. Cryptographic signature verification is performed separately.'}
         return {'status': 'KEY_NOT_FOUND', 'selector': selector, 'domain': dkim_domain, 'record': None, 'details': 'DKIM public key record not found'}
     except Exception as e:
         return {'status': 'LOOKUP_FAILED', 'selector': selector, 'domain': dkim_domain, 'record': None, 'details': str(e)}
 
-def analyze_authentication(message, sender_domain):
+
+
+def verify_dkim_signature(message, raw_message):
+    signature = parse_dkim_signature(message)
+
+    if not signature:
+        return {
+            'status': 'NOT_PRESENT',
+            'details': 'No DKIM-Signature header found'
+        }
+
+    if not signature.get('selector') or not signature.get('domain'):
+        return {
+            'status': 'INVALID_HEADER',
+            'details': 'DKIM signature is missing its selector or signing domain'
+        }
+
+    try:
+        verified = dkim.verify(raw_message)
+
+        if verified:
+            return {
+                'status': 'PASS',
+                'details': 'Cryptographic DKIM signature verification successful'
+            }
+
+        return {
+            'status': 'FAIL',
+            'details': 'Cryptographic DKIM signature verification failed'
+        }
+
+    except dkim.ValidationError as e:
+        return {
+            'status': 'FAIL',
+            'details': f'DKIM signature validation failed: {str(e)}'
+        }
+
+    except dkim.DKIMException as e:
+        return {
+            'status': 'ERROR',
+            'details': f'DKIM verification could not be completed: {str(e)}'
+        }
+
+    except Exception as e:
+        return {
+            'status': 'ERROR',
+            'details': f'Unexpected DKIM verification error: {str(e)}'
+        }
+
+
+
+def analyze_authentication(message, sender_domain, raw_message):
     authentication_results = message.get('Authentication-Results')
+
     header_spf = 'NOT_REPORTED'
     header_dkim = 'NOT_REPORTED'
     header_dmarc = 'NOT_REPORTED'
+
     if authentication_results:
         auth_lower = authentication_results.lower()
-        spf_match = re.search('\\bspf=(pass|fail|softfail|neutral|none|temperror|permerror)', auth_lower)
-        dkim_match = re.search('\\bdkim=(pass|fail|neutral|none|temperror|permerror)', auth_lower)
-        dmarc_match = re.search('\\bdmarc=(pass|fail|bestguesspass|none|temperror|permerror)', auth_lower)
+
+        spf_match = re.search(
+            r'\bspf=(pass|fail|softfail|neutral|none|temperror|permerror)',
+            auth_lower
+        )
+        dkim_match = re.search(
+            r'\bdkim=(pass|fail|neutral|none|temperror|permerror)',
+            auth_lower
+        )
+        dmarc_match = re.search(
+            r'\bdmarc=(pass|fail|bestguesspass|none|temperror|permerror)',
+            auth_lower
+        )
+
         if spf_match:
             header_spf = spf_match.group(1).upper()
+
         if dkim_match:
             header_dkim = dkim_match.group(1).upper()
+
         if dmarc_match:
             header_dmarc = dmarc_match.group(1).upper()
+
     spf = check_spf(sender_domain)
-    dkim = check_dkim(message, sender_domain)
+    dkim_dns = check_dkim(message, sender_domain)
+    dkim_verification = verify_dkim_signature(message, raw_message)
     dmarc = check_dmarc(sender_domain)
-    return {'status': 'ANALYZED', 'authentication_results_header': authentication_results, 'spf': {'header_result': header_spf, 'live_dns': spf}, 'dkim': {'header_result': header_dkim, 'live_dns': dkim}, 'dmarc': {'header_result': header_dmarc, 'live_dns': dmarc}}
+
+    return {
+        'status': 'ANALYZED',
+        'authentication_results_header': authentication_results,
+        'spf': {
+            'header_result': header_spf,
+            'live_dns': spf
+        },
+        'dkim': {
+            'header_result': header_dkim,
+            'live_dns': dkim_dns,
+            'cryptographic_verification': dkim_verification
+        },
+        'dmarc': {
+            'header_result': header_dmarc,
+            'live_dns': dmarc
+        }
+    }
+
 
 
 def analyze_sender(message):
@@ -856,7 +943,7 @@ async def analyze_email(file: UploadFile = File(...)):
 
         sender_result = analyze_sender(message)
         sender_domain = sender_result.get('domain', '')
-        authentication = analyze_authentication(message, sender_domain)
+        authentication = analyze_authentication(message, sender_domain, raw_message=content)
         body = extract_email_body(message)
         urls = extract_urls(body)
 
@@ -1013,7 +1100,7 @@ async def analyze_email(file: UploadFile = File(...)):
             'forensic_notes': [
                 'Live DNS checks provide domain configuration intelligence.',
                 'IP geolocation is informational and does not by itself indicate malicious activity.',
-                'DKIM public-key presence is checked, but full cryptographic DKIM signature verification is not implemented.',
+                'DKIM public-key presence and cryptographic signature verification are checked. Verification results depend on the availability and validity of the signing key and email signature.',
                 'Domain risk combines DNS configuration, structure, suspicious wording, and explainable brand look-alike signals.'
             ]
         }

@@ -1040,7 +1040,16 @@ function App() {
 
               <p>
                 <b>Domain:</b>{" "}
-                {display(result.authentication?.dkim?.domain)}
+                {display(result.authentication?.dkim?.live_dns?.domain)}
+              </p>
+             <p>
+              <b>Cryptographic Verification:</b>{" "}
+                {display(result.authentication?.dkim?.cryptographic_verification?.status)}
+             </p>
+
+             <p>
+                <b>Verification Details:</b>{" "}
+                {display(result.authentication?.dkim?.cryptographic_verification?.details)}
               </p>
             </div>
 
@@ -1066,9 +1075,9 @@ function App() {
           </div>
 
           <div className="authentication-note">
-            ℹ️ Live DNS checks verify SPF/DMARC policies and
-            DKIM public-key presence. Full cryptographic DKIM
-            signature verification is not implemented yet.
+            ℹ️ SPF and DMARC policies are checked using live DNS.
+            DKIM analysis includes public-key lookup and
+            cryptographic signature verification.
           </div>
         </section>
 
