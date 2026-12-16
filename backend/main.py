@@ -1,4 +1,4 @@
-import re
+﻿import re
 import hashlib
 import ipaddress
 import socket
@@ -129,9 +129,11 @@ def analyze_domain(domain):
     result['txt_records'] = query_records('TXT')
     result['dns_health'] = {'has_a': bool(result['a_records']), 'has_aaaa': bool(result['aaaa_records']), 'has_mx': bool(result['mx_records']), 'has_ns': bool(result['ns_records']), 'has_txt': bool(result['txt_records'])}
     spf_records = [r for r in result['txt_records'] if r.lower().startswith('v=spf1')]
+
     if spf_records:
         spf_record = spf_records[0]
         low = spf_record.lower()
+
         if '-all' in low:
             spf_status = 'STRICT'
         elif '~all' in low:
@@ -142,14 +144,17 @@ def analyze_domain(domain):
             spf_status = 'INSECURE'
         else:
             spf_status = 'PRESENT'
+
         result['spf'] = {'status': spf_status, 'record': spf_record}
+
         if spf_status == 'INSECURE':
             result['risk_score'] += 8
             result['indicators'].append('SPF policy allows all senders (+all)')
+
     else:
         result['spf'] = {'status': 'MISSING', 'record': None}
-        result['risk_score'] += 5
-        result['indicators'].append('SPF record not found')
+        result['indicators'].append('SPF record not found (informational)')
+
     try:
         dmarc_answers = resolver.resolve(f'_dmarc.{domain}', 'TXT')
         dmarc_records = [str(a).strip().strip('"') for a in dmarc_answers]
@@ -171,21 +176,18 @@ def analyze_domain(domain):
                 result['indicators'].append('DMARC policy is monitoring only (p=none)')
         else:
             result['dmarc'] = {'status': 'MISSING', 'policy': None, 'record': None}
-            result['risk_score'] += 5
-            result['indicators'].append('DMARC record not found')
+            result['indicators'].append('DMARC record not found (informational)')
     except Exception:
         result['dmarc'] = {'status': 'MISSING', 'policy': None, 'record': None}
-        result['risk_score'] += 5
-        result['indicators'].append('DMARC record not found')
+        result['indicators'].append('DMARC record not found (informational)')
+
     if not result['mx_records']:
-        result['risk_score'] += 3
-        result['indicators'].append('No MX records found for domain')
+        result['indicators'].append('No MX records found for domain (informational)')
     if not result['ns_records']:
-        result['risk_score'] += 2
-        result['indicators'].append('No NS records found for domain')
+        result['indicators'].append('No NS records found for domain (informational)')
     if not result['a_records'] and (not result['aaaa_records']):
-        result['risk_score'] += 5
-        result['indicators'].append('Domain has no A or AAAA record')
+        result['indicators'].append('Domain has no A or AAAA record (informational)')
+
     labels = [x for x in domain.split('.') if x]
     registrable = '.'.join(labels[-2:]) if len(labels) >= 2 else domain
     candidate = registrable.split('.')[0]
@@ -230,8 +232,8 @@ def analyze_domain(domain):
             if not label:
                 continue
             translated_label = normalize_lookalike_text(label)
-            original_ratio = SequenceMatcher(None, label, normalized_brand).ratio()
-            translated_ratio = SequenceMatcher(None, translated_label, normalized_brand).ratio()
+            original_ratio = SequenceMatcher(None, label[:len(normalized_brand)], normalized_brand).ratio()
+            translated_ratio = SequenceMatcher(None, translated_label[:len(normalized_brand)], normalized_brand).ratio()
             current_similarity = max(original_ratio, translated_ratio)
             if normalized_brand in label:
                 current_reason = 'brand name embedded in domain'
@@ -520,16 +522,44 @@ def analyze_sender(message):
 
 
 def analyze_url(url):
-    result = {'url': url, 'domain': '', 'scheme': '', 'risk_score': 0, 'risk_level': 'LOW', 'indicators': [], 'domain_intelligence': None}
+    result = {
+        'url': url,
+        'domain': '',
+        'scheme': '',
+        'validation_status': 'INVALID',
+        'risk_score': 0,
+        'risk_level': 'LOW',
+        'indicators': [],
+        'domain_intelligence': None
+    }
+
     try:
-        parsed = urlparse(url)
+        if not isinstance(url, str) or not url.strip():
+            result['indicators'].append('Invalid URL: empty or non-text input')
+            return result
+
+        parsed = urlparse(url.strip())
         scheme = parsed.scheme.lower()
         hostname = parsed.hostname or ''
+
         result['scheme'] = scheme
         result['domain'] = hostname
+        if not scheme:
+            result['validation_status'] = 'INVALID'
+            result['indicators'].append('Invalid URL: scheme is missing')
+            return result
+        if scheme not in ('http', 'https'):
+            result['validation_status'] = 'UNSUPPORTED'
+            result['indicators'].append('Unsupported URL scheme')
+            return result
+
+        if not hostname:
+            result['indicators'].append('Invalid URL: hostname is missing')
+            return result
+        result['validation_status'] = 'VALID'
         score = 0
         if scheme == 'http':
-            score += 20
+            score += 10
             result['indicators'].append('Unencrypted HTTP connection')
         try:
             ipaddress.ip_address(hostname)
@@ -540,11 +570,11 @@ def analyze_url(url):
         suspicious_keywords = ['login', 'verify', 'account', 'password', 'secure', 'update', 'confirm', 'bank', 'wallet', 'otp']
         found_keywords = [keyword for keyword in suspicious_keywords if keyword in url.lower()]
         if found_keywords:
-            keyword_score = min(len(found_keywords) * 8, 25)
+            keyword_score = min(len(found_keywords) * 5, 15)
             score += keyword_score
             result['indicators'].append('Suspicious security/account keywords detected')
-        if len(url) > 100:
-            score += 10
+        if len(url) > 150:
+            score += 5
             result['indicators'].append('Unusually long URL')
         if '@' in url:
             score += 15
@@ -554,12 +584,12 @@ def analyze_url(url):
             if len(labels) >= 4:
                 score += 5
                 result['indicators'].append('Multiple subdomains detected')
-        lookalike_patterns = ['paypa1', 'micros0ft', 'g00gle', 'amaz0n', 'app1e', 'faceb00k', 'netfl1x', 'secure-login', 'account-verify']
+        lookalike_patterns = ['paypa1', 'micros0ft', 'g00gle', 'amaz0n', 'app1e', 'faceb00k', 'netfl1x']
         if any((pattern in hostname.lower() for pattern in lookalike_patterns)):
             score += 25
             result['indicators'].append('Possible look-alike or impersonation domain')
         if hostname.count('-') >= 3:
-            score += 10
+            score += 5
             result['indicators'].append('Domain contains multiple hyphens')
         result['risk_score'] = min(score, 100)
         result['risk_level'] = get_threat_level(result['risk_score'])

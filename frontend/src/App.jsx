@@ -1,4 +1,4 @@
-
+﻿
 import React, { useEffect, useMemo, useState } from "react";
 import "./App.css";
 
@@ -17,17 +17,7 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
-  const [history, setHistory] = useState([]);
-  const [activePage, setActivePage] = useState("analyzer");
-
-  const [historySearch, setHistorySearch] = useState("");
-  const [historyFilter, setHistoryFilter] = useState("ALL");
-
-  // ============================================================
-  // LOAD HISTORY
-  // ============================================================
-
-  useEffect(() => {
+  const [history, setHistory] = useState(() => {
     try {
       const savedHistory = localStorage.getItem(HISTORY_KEY);
 
@@ -35,14 +25,21 @@ function App() {
         const parsed = JSON.parse(savedHistory);
 
         if (Array.isArray(parsed)) {
-          setHistory(parsed);
+          return parsed;
         }
       }
     } catch (err) {
       console.error("Unable to load analysis history:", err);
     }
-  }, []);
 
+    return [];
+  });
+  const [activePage, setActivePage] = useState("analyzer");
+
+  const [historySearch, setHistorySearch] = useState("");
+  const [historyFilter, setHistoryFilter] = useState("ALL");
+
+  // ============================================================
   // ============================================================
   // SAVE HISTORY
   // ============================================================
@@ -1209,6 +1206,10 @@ function App() {
                 <div className="info-grid">
                   <Info label="Domain" value={url.domain} />
                   <Info label="Scheme" value={url.scheme} />
+                  <Info
+                    label="Validation Status"
+                    value={url.validation_status || "UNKNOWN"}
+                  />
 
                   <Info
                     label="Risk Score"
